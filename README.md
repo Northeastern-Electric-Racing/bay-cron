@@ -1,39 +1,35 @@
 # bay-cron
 
-Runs FinishLine's scheduled jobs (Slack notifications, meeting attendance, and so on) from a 24/7 server in the bay, instead of GitHub Actions.
+Sends FinishLine's scheduler heartbeat from a 24/7 server in the bay, instead of GitHub Actions (whose scheduled runs were delayed by hours).
 
-bay-cron doesn't do any of the work itself. On a schedule, it sends an authenticated `POST` to a FinishLine backend endpoint, and the backend does the rest.
+bay-cron doesn't know which jobs exist. Once a minute it sends an authenticated `POST /notifications/tick` to the FinishLine backend. The backend's job registry (`src/backend/src/utils/scheduled-jobs.utils.ts` in FinishLine) decides what is due, claims each scheduled run exactly once, and runs it.
 
 ## How it works
 
-Each job is a small file that declares a name, a cron schedule, and the backend endpoint to call:
+There is one job, `src/jobs/tick.ts`:
 
 ```ts
-import { defineJob } from '../types.js';
-
 export default defineJob({
-  name: 'meeting-attendance',
-  schedule: '*/5 * * * *',
-  endpoint: '/notifications/attendance'
+  name: 'tick',
+  schedule: '* * * * *',
+  endpoint: '/notifications/tick',
+  timeoutMs: 30_000
 });
 ```
 
-On startup, bay-cron logs one line per job:
+The backend replies `202` right away with which jobs it started and which it skipped, then runs them in the background:
 
 ```
-[2026-10-26T21:49:37.226Z] scheduled daily-notifications (0 9 * * * America/New_York) → /notifications/task-deadlines, next run 2026-10-27T13:00:00.000Z
+[2026-12-20T14:00:00.412Z] tick: ok 202 in 38ms {"started":["meeting-attendance","daily-notifications"],"missed":[]}
 ```
 
-Schedules are interpreted in the timezone shown on that line (`America/New_York`), so a `0 9 * * *` job fires at 9:00 AM local time year-round, including across daylight saving changes.
+`missed` lists jobs whose scheduled time passed its grace window (usually one hour) with no tick, for example because this server was down. Those runs are skipped, not sent late.
 
 Each request sends the shared secret as the raw `Authorization` header value, with no `Bearer` prefix. The backend rejects anything that doesn't match its own `NOTIFICATION_ENDPOINT_SECRET`.
 
-### Adding a job
+### Adding or changing a job
 
-1. Create a new job file next to the existing ones, following the example above.
-2. Optionally, set `timeoutMs` for jobs that can be slow. `daily-notifications` uses 10 minutes, because Slack can be slow.
-3. Rebuild: `docker compose up -d --build`.
-4. Check that the new job appears in the startup `scheduled` lines: `docker compose logs bay-cron | grep scheduled`.
+Don't do it here. Add it to the registry in FinishLine and deploy the backend; bay-cron needs no change. Per-job run history (last run, success, error) lives in the backend's `Scheduled_Job` table.
 
 ## Setup
 
@@ -85,17 +81,17 @@ docker exec bay-cron sh -c 'wget -qO- "$BACKEND_URL" || curl -s "$BACKEND_URL"'
 
 A working backend responds with `"Welcome to FinishLine"`.
 
-### Triggering a job manually
+### Triggering a tick manually
 
-You don't need to wait for the schedule. From the backend's host:
+A tick only runs jobs that are due. To force one specific job, call its own endpoint instead (for example `/notifications/attendance`). From the backend's host:
 
 ```sh
-curl -i -X POST http://localhost:3001/notifications/attendance -H "Authorization: <secret>"
+curl -i -X POST http://localhost:3001/notifications/tick -H "Authorization: <secret>"
 ```
 
 | Response | Meaning |
 | --- | --- |
-| `200` | It worked. |
+| `200` / `202` | It worked. |
 | `401` | Wrong secret or header format. |
 | `403` | The backend's `ADMIN_USER_ID` user lacks an `ADMIN`/`APP_ADMIN` role. |
 | `500` | Check the backend's logs. |
@@ -105,7 +101,7 @@ curl -i -X POST http://localhost:3001/notifications/attendance -H "Authorization
 `bay-cron-tui` is a terminal dashboard that shows:
 
 - The container's state, uptime, restart count, and current commit.
-- Every scheduled job, with its schedule, last run, next run, and last output line.
+- The tick job, with its last run, next run, and last output line (which lists the backend jobs it started).
 - A live tail of the container's logs.
 
 It also runs the start, stop, pull, and build actions above.
